@@ -50,6 +50,10 @@
           <span id="sync" class="sync" role="status" aria-live="polite"><span></span>Пример карты</span>
           <button class="button secondary" id="import" aria-label="Импорт карты" title="Импорт карты из JSON"><span data-icon="upload"></span><span class="action-text">Импорт</span></button>
           <button class="button secondary" id="export"><span data-icon="download"></span><span class="action-text">Экспорт</span></button>
+          <div class="mode-switch" role="group" aria-label="Режим отображения">
+            <button class="button secondary" id="mode-map" aria-pressed="true" title="Карта"><span data-icon="map"></span><span class="action-text">Карта</span></button>
+            <button class="button secondary" id="mode-graph" aria-pressed="false" title="Граф знаний"><span data-icon="graph"></span><span class="action-text">Граф</span></button>
+          </div>
           <button class="button secondary" id="view-mode" aria-pressed="false"><span data-icon="eye"></span><span class="action-text">Просмотр</span></button>
           <button class="button secondary" id="node-style" aria-label="Текстовый вид" aria-pressed="false" title="Текстовый вид"><span data-icon="text"></span><span class="action-text">Текст</span></button>
           <button class="button secondary" id="layout-mode" aria-label="Свободное размещение" aria-pressed="false" title="Включить свободное размещение" hidden><span data-icon="move"></span><span class="action-text">Свободно</span></button>
@@ -62,8 +66,29 @@
       <div class="work-area">
         <section class="canvas" id="canvas" aria-label="Холст ментальной карты" tabindex="0">
           <div class="canvas-info">
-            <div class="canvas-label"><span data-icon="map"></span> ХОЛСТ КАРТЫ</div>
+            <div class="canvas-label"><span data-icon="map" id="canvas-icon"></span><span id="canvas-label-text">ХОЛСТ КАРТЫ</span></div>
             <div class="canvas-meta" id="map-meta"></div>
+          </div>
+          <div class="graph-panel" id="graph-panel" hidden>
+            <div class="graph-toolbar" role="group" aria-label="Навигация по графу знаний">
+              <span class="graph-caption">ГРАФ ЗНАНИЙ</span>
+              <button class="icon-button" id="graph-back" aria-label="Назад" title="Назад (Alt+←)" data-icon="back" disabled></button>
+              <button class="icon-button" id="graph-forward" aria-label="Вперёд" title="Вперёд (Alt+→)" data-icon="forward" disabled></button>
+              <button class="icon-button" id="graph-root" aria-label="К центральной идее" title="К центральной идее (Home)" data-icon="home"></button>
+              <span class="toolbar-divider"></span>
+              <span class="graph-search">
+                <input id="graph-search" type="search" placeholder="Найти идею…" aria-label="Найти идею" autocomplete="off">
+                <span class="graph-search-results" id="graph-search-results" role="listbox" aria-label="Узлы карты" hidden></span>
+              </span>
+              <span class="toolbar-divider"></span>
+              <button class="button secondary" id="graph-add" title="Создать дочернюю идею"><span data-icon="plus"></span><span class="action-text">Дочерняя идея</span></button>
+              <button class="button secondary" id="graph-link" title="Связать с существующей идеей"><span data-icon="link"></span><span class="action-text">Связать идею</span></button>
+            </div>
+            <div class="graph-legend" aria-hidden="true">
+              <span><i class="legend-line legend-main"></i>ветвь</span>
+              <span><i class="legend-line legend-extra"></i>доп. родитель → потомок</span>
+              <span><i class="legend-line legend-jump"></i>связанная</span>
+            </div>
           </div>
           <div class="map-stage" id="stage">
             <svg class="connections" aria-hidden="true">

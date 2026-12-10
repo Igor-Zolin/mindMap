@@ -1,5 +1,5 @@
 import { applyIcons, icon } from './icons.js';
-import { AppError, MapWorkspace, colorFamilies, mapCreationFromExport, maxTitleLength } from './map-model.js';
+import { AppError, MapWorkspace, colorFamilies, graphNeighbors, mapCreationFromExport, maxTitleLength, rootBranches } from './map-model.js';
 import { element, MapView, mountDetailsPanel, renderMarkdown, setColor, visibleMapNodes } from './map-view.js';
 
 const $ = id => document.getElementById(id);
@@ -20,7 +20,8 @@ const branches = [
 const demo = {
   id: 'example', title: 'Запуск продукта',
   nodes: [{ id: 'root', parentId: null, title: 'Запуск продукта', color: 'amber',
-    notes: 'Разложите подготовку к запуску на направления, задачи и критерии успеха.' }, ...branches]
+    notes: 'Разложите подготовку к запуску на направления, задачи и критерии успеха.' }, ...branches],
+  links: [{ from: 'metrics', to: 'audience', kind: 'jump' }, { from: 'strategy', to: 'content', kind: 'parent' }]
 };
 const plurals = new Intl.PluralRules('ru');
 const nodeLabels = { one: 'узел', few: 'узла', many: 'узлов' };
@@ -32,8 +33,11 @@ let maps = [];
 let map = null;
 let selection = ['root'];
 let viewing = false;
+let mode = 'map';
 const collapsedMaps = new Map();
 const mapHistories = new Map();
+const graphStates = new Map();
+let graphTransition = false;
 const historyLimit = 25;
 let textStyle = false;
 let paletteExpanded = false;
@@ -45,7 +49,8 @@ let toastTimer;
 let dialogAction;
 const view = new MapView($('canvas'), {
   onSelect: selectNode, onOpenLink: openMap, onAdd: startAdd, onMarquee: selectNodes, onRename: renameNode,
-  onBranchStart: id => selectNodes([id]), onBranchDrop: moveBranch, onCollapse: toggleCollapse
+  onBranchStart: id => selectNodes([id]), onBranchDrop: moveBranch, onCollapse: toggleCollapse,
+  onNavigate: graphNavigate
 });
 const workArea = document.querySelector('.work-area');
 const details = mountDetailsPanel(workArea);
@@ -57,6 +62,7 @@ applyIcons();
 const guestKey = 'mindmap.guest-maps.v1';
 const themeKey = 'mindmap.theme';
 const nodeStyleKey = 'mindmap.node-style';
+const modeKey = 'mindmap.mode';
 const trackpadKey = 'mindmap.trackpad';
 const wheelSensitivityKey = 'mindmap.wheel-sensitivity';
 const minWheelSensitivity = 10;
@@ -135,6 +141,111 @@ function button(text, kind, glyph, click) {
   return control;
 }
 
+function graphState() {
+  const displayed = displayMap();
+  if (!displayed) return null;
+  let state = graphStates.get(displayed.id);
+  if (!state) {
+    state = { active: 'root', back: [], forward: [] };
+    graphStates.set(displayed.id, state);
+  }
+  if (!displayed.nodes.some(node => node.id === state.active)) {
+    state.active = 'root';
+    state.back.length = 0;
+    state.forward.length = 0;
+  }
+  return state;
+}
+
+function graphNavigate(id) {
+  const displayed = displayMap();
+  const state = graphState();
+  if (!state || !displayed.nodes.some(node => node.id === id)) return;
+  if (state.active === id) {
+    if (viewing) {
+      const node = displayed.nodes.find(item => item.id === id);
+      if (node) details.show(node.title, node.notes, view.buttons.get(id));
+    }
+    return;
+  }
+  if (busy || view.editingTitle) return;
+  if (draft?.dirty()) {
+    const pending = draft;
+    pending.flush().then(() => {
+      if (draft === pending && !pending.dirty()) graphNavigate(id);
+    });
+    return;
+  }
+  state.back.push(state.active);
+  if (state.back.length > 64) state.back.shift();
+  state.forward.length = 0;
+  state.active = id;
+  selection = [id];
+  graphTransition = true;
+  render();
+  if (viewing) {
+    const node = displayed.nodes.find(item => item.id === id);
+    if (node) details.show(node.title, node.notes, view.buttons.get(id));
+  }
+}
+
+function graphStep(direction) {
+  const state = graphState();
+  const displayed = displayMap();
+  if (!state || busy || view.editingTitle) return;
+  const stack = direction === 'back' ? state.back : state.forward;
+  const other = direction === 'back' ? state.forward : state.back;
+  let target;
+  while (stack.length && !displayed.nodes.some(node => node.id === stack.at(-1))) stack.pop();
+  if (!stack.length) return;
+  target = stack.pop();
+  other.push(state.active);
+  state.active = target;
+  selection = [target];
+  graphTransition = true;
+  render();
+}
+
+function setMode(next) {
+  if (next === mode || busy || view.editingTitle || view.gestureActive || !allowLeaving()) return;
+  mode = next;
+  try { browserStorage?.setItem(modeKey, next); } catch { /* Keep the current session mode. */ }
+  if (next === 'graph') {
+    const displayed = displayMap();
+    const state = graphState();
+    if (state && displayed) {
+      const target = selection.length === 1 && displayed.nodes.some(node => node.id === selection[0])
+        ? selection[0] : 'root';
+      if (target !== state.active) {
+        state.back.push(state.active);
+        state.forward.length = 0;
+        state.active = target;
+      }
+      selection = [state.active];
+    }
+  }
+  render({ fit: true });
+}
+
+function updateGraphPanel(state) {
+  const panel = $('graph-panel');
+  panel.hidden = !state;
+  if (!state) return;
+  $('graph-back').disabled = !state.back.length;
+  $('graph-forward').disabled = !state.forward.length;
+  $('graph-root').disabled = state.active === 'root';
+  const editable = Boolean(map) && !viewing;
+  $('graph-add').disabled = !editable;
+  $('graph-link').disabled = !editable || map.nodes.length < 2;
+}
+
+function freerSide(nodes) {
+  let left = 0;
+  let right = 0;
+  for (const { side } of rootBranches(nodes)) side === 'left' ? left++ : right++;
+  return left < right ? 'left' : 'right';
+}
+
 function renderRail() {
   const displayed = displayMap();
   const listed = maps;
@@ -184,27 +295,32 @@ function updateLinkControls() {
 function render({ fit = false, preserveDraft = false } = {}) {
   const displayed = displayMap();
   const collapsed = collapsedMaps.get(displayed?.id) ?? new Set();
-  if (displayed && selection.length) {
+  const graphMode = mode === 'graph' && Boolean(displayed);
+  const graph = graphMode ? graphState() : null;
+  if (graph) selection = [graph.active];
+  else if (displayed && selection.length) {
     const visible = new Set(visibleMapNodes(displayed.nodes, collapsed).map(node => node.id));
     selection = selection.filter(id => visible.has(id));
     if (!selection.length) selection = ['root'];
   }
   $('map-title').textContent = displayed?.title || 'Мои карты';
   $('map-meta').textContent = displayed ? labelCount(displayed.nodes.length) + (displayed.id === demo.id ? ' · Пример' : '') : '';
+  $('mode-map').setAttribute('aria-pressed', String(!graphMode));
+  $('mode-graph').setAttribute('aria-pressed', String(graphMode));
   workArea.classList.toggle('view-mode', viewing);
   $('create').hidden = viewing;
   $('empty-create').hidden = viewing;
   $('import').hidden = viewing;
-  $('add').hidden = viewing || !map;
+  $('add').hidden = viewing || !map || graphMode;
   $('toggle-inspector').hidden = viewing;
   $('inspector').hidden = viewing;
-  const mode = $('view-mode');
+  const modeToggle = $('view-mode');
   const modeLabel = viewing ? 'Редактировать' : 'Просмотр';
-  mode.setAttribute('aria-pressed', String(viewing));
-  mode.setAttribute('aria-label', modeLabel);
-  mode.title = viewing ? 'Вернуться к редактированию' : 'Открыть режим просмотра';
-  mode.firstElementChild.innerHTML = icon(viewing ? 'edit' : 'eye');
-  mode.lastElementChild.textContent = modeLabel;
+  modeToggle.setAttribute('aria-pressed', String(viewing));
+  modeToggle.setAttribute('aria-label', modeLabel);
+  modeToggle.title = viewing ? 'Вернуться к редактированию' : 'Открыть режим просмотра';
+  modeToggle.firstElementChild.innerHTML = icon(viewing ? 'edit' : 'eye');
+  modeToggle.lastElementChild.textContent = modeLabel;
   updateAddButton();
   $('export').disabled = !displayed;
   $('empty').hidden = Boolean(displayed);
@@ -212,10 +328,18 @@ function render({ fit = false, preserveDraft = false } = {}) {
   $('node-style').setAttribute('aria-pressed', String(textStyle));
   const free = displayed?.layout === 'free';
   const layoutMode = $('layout-mode');
-  layoutMode.hidden = !map || viewing;
+  layoutMode.hidden = !map || viewing || graphMode;
   layoutMode.setAttribute('aria-pressed', String(free));
   layoutMode.title = free ? 'Вернуться к автоматической раскладке' : 'Включить свободное размещение';
-  view.render(displayed, selection, fit, Boolean(map) && !viewing, textStyle, collapsed);
+  $('canvas-icon').innerHTML = icon(graphMode ? 'graph' : 'map');
+  $('canvas-label-text').textContent = graphMode ? 'ГРАФ ЗНАНИЙ' : 'ХОЛСТ КАРТЫ';
+  if (graphMode) {
+    view.renderGraph(displayed, graph.active, selection, { fit, editable: Boolean(map) && !viewing, collapsed, textStyle, transition: graphTransition });
+    graphTransition = false;
+  } else {
+    view.render(displayed, selection, fit, Boolean(map) && !viewing, textStyle, collapsed);
+  }
+  updateGraphPanel(graph);
   if (viewing) {
     const selected = displayed?.nodes.find(node => node.id === selection[0]);
     if (selected) details.update(selected.title, selected.notes, view.buttons.get(selected.id));
@@ -379,6 +503,7 @@ function renderInspector() {
   body.append(form);
 
   if (!editable) {
+    if (mode === 'graph') body.append(graphLinksBlock(displayed, node, false));
     footer.append(element('p', null, 'Создайте копию, чтобы редактировать эту карту в своём пространстве.'));
     footer.append(button('Использовать пример', 'primary', 'copy', copyExample));
     return;
@@ -405,6 +530,7 @@ function renderInspector() {
   choose.id = 'choose-linked-map';
   links.append(open, choose, button('Создать карту из узла', 'secondary', 'plus', showLinkedCreate));
   body.append(links);
+  if (mode === 'graph') body.append(graphLinksBlock(displayed, node, true));
   updateLinkControls();
   if (!root) {
     const actions = element('div', 'inspector-actions');
@@ -484,7 +610,7 @@ function childBranchesForSelection(nodes, ids) {
 function updateRootActions() {
   const displayed = displayMap();
   const actions = $('root-actions');
-  actions.hidden = viewing || !displayed || selection.length !== 1 || selection[0] !== 'root';
+  actions.hidden = viewing || mode === 'graph' || !displayed || selection.length !== 1 || selection[0] !== 'root';
   if (actions.hidden) return;
   const collapsed = collapsedMaps.get(displayed.id);
   $('hide-all-nodes').disabled = !displayed.nodes.some(node => node.parentId === 'root' && !collapsed?.has(node.id));
@@ -688,7 +814,7 @@ function historyForMap(create = false) {
 
 function historyState(saved) {
   return {
-    tree: saved ? { nodes: map.nodes, layout: map.layout ?? 'auto' } : null,
+    tree: saved ? { nodes: map.nodes, layout: map.layout ?? 'auto', links: map.links } : null,
     collapsed: new Set(collapsedMaps.get(map.id)),
     selection: [...selection]
   };
@@ -864,6 +990,93 @@ function moveBranch(nodeId, parentId, side, position) {
   mutate('move_node', { nodeId, parentId, side, position }, map.revision);
 }
 
+function graphLinksBlock(displayed, node, editable) {
+  const neighborhood = graphNeighbors(displayed, node.id);
+  const block = element('div', 'graph-links');
+  block.append(element('h3', 'graph-links-heading', 'Связи идеи'));
+  const rows = element('div', 'graph-links-list');
+  const roleLabels = { parent: 'Родитель', child: 'Потомок', related: 'Связанная' };
+  for (const item of neighborhood.links) {
+    if (!item.node) continue;
+    const row = element('div', 'graph-link-row');
+    const extra = !item.primary && item.role !== 'related' ? ' · доп.' : '';
+    const role = element('span', 'graph-link-role', roleLabels[item.role] + extra);
+    const nav = element('button', 'graph-link-target', item.node.title);
+    nav.type = 'button';
+    nav.title = 'Перейти к идее «' + item.node.title + '»';
+    nav.onclick = () => graphNavigate(item.node.id);
+    row.append(role, nav);
+    if (item.link && editable) {
+      const remove = element('button', 'icon-button graph-link-remove');
+      remove.type = 'button';
+      remove.innerHTML = icon('x');
+      const label = 'Удалить связь с «' + item.node.title + '»';
+      remove.setAttribute('aria-label', label);
+      remove.title = label;
+      remove.onclick = () => {
+        if (!busy) mutate('remove_link', { from: item.link.from, to: item.link.to, kind: item.link.kind }, map.revision);
+      };
+      row.append(remove);
+    }
+    rows.append(row);
+  }
+  if (!rows.children.length) rows.append(element('p', 'inspector-empty', 'У идеи пока нет связей.'));
+  block.append(rows);
+  if (editable) {
+    const actions = element('div', 'graph-link-actions');
+    actions.append(
+      button('Дочерняя идея', 'secondary', 'plus', showGraphChild),
+      button('Связать идею', 'secondary', 'link', showGraphLink)
+    );
+    block.append(actions);
+  }
+  return block;
+}
+
+function showGraphChild() {
+  if (busy || !map || viewing || mode !== 'graph' || !allowLeaving()) return;
+  const state = graphState();
+  const active = map.nodes.find(item => item.id === state.active);
+  if (!active) return;
+  const revision = map.revision;
+  const input = titleInput('Название идеи');
+  const placement = { parentId: active.id };
+  if (active.id === 'root') placement.side = freerSide(map.nodes);
+  showDialog({
+    title: 'Новая дочерняя идея', glyph: 'plus',
+    description: 'Идея станет потомком «' + active.title + '» в графе и ветвью карты.',
+    fields: [field('Название', input)], submit: 'Создать',
+    action: () => mutate('add_node', { ...placement, title: input.value }, revision, true)
+  });
+}
+
+function showGraphLink() {
+  if (busy || !map || viewing || mode !== 'graph' || !allowLeaving()) return;
+  const state = graphState();
+  const active = map.nodes.find(item => item.id === state.active);
+  if (!active || map.nodes.length < 2) return;
+  const revision = map.revision;
+  const select = element('select');
+  for (const item of map.nodes.filter(item => item.id !== active.id)) {
+    select.add(new Option(item.title, item.id));
+  }
+  const relation = element('select');
+  relation.add(new Option('Выбранная — потомок идеи', 'child'));
+  relation.add(new Option('Выбранная — родитель идеи', 'parent'));
+  relation.add(new Option('Связанная идея (без направления)', 'jump'));
+  showDialog({
+    title: 'Связать идею', glyph: 'link',
+    description: 'Направленная связь «родитель → потомок» даёт идее ещё одного родителя. «Связанная» соединяет идеи без направления. Основная ветвь карты не меняется.',
+    fields: [field('Идея', select), field('Тип связи', relation)], submit: 'Связать',
+    action: () => {
+      const kind = relation.value === 'jump' ? 'jump' : 'parent';
+      const from = relation.value === 'parent' ? select.value : active.id;
+      const to = relation.value === 'parent' ? active.id : select.value;
+      return mutate('add_link', { from, to, kind }, revision, true);
+    }
+  });
+}
+
 function showDeleteNode() {
   if (busy || !map || viewing || view.editingTitle) return;
   const nodeIds = selection.filter(id => id !== 'root');
@@ -921,7 +1134,15 @@ async function mutate(action, fields, revision, inDialog = false, preserveDraft 
         } else {
           if (action === 'add_node') {
             const previousIds = new Set(map.nodes.map(node => node.id));
-            selection = [result.nodes.find(node => !previousIds.has(node.id)).id];
+            const added = result.nodes.find(node => !previousIds.has(node.id));
+            selection = [added.id];
+            const graph = mode === 'graph' && graphStates.get(id);
+            if (graph && graph.active !== added.id) {
+              graph.back.push(graph.active);
+              graph.forward.length = 0;
+              graph.active = added.id;
+              graphTransition = true;
+            }
           }
           map = result.sourceMap ?? result;
           if (action === 'add_node' || action === 'move_node') {
@@ -1148,6 +1369,73 @@ $('account').onclick = () => {
   else if (!busy && allowLeaving()) signOut();
 };
 $('import').onclick = showImport;
+$('mode-map').onclick = () => setMode('map');
+$('mode-graph').onclick = () => setMode('graph');
+$('graph-back').onclick = () => graphStep('back');
+$('graph-forward').onclick = () => graphStep('forward');
+$('graph-root').onclick = () => graphNavigate('root');
+$('graph-add').onclick = showGraphChild;
+$('graph-link').onclick = showGraphLink;
+{
+  const search = $('graph-search');
+  const results = $('graph-search-results');
+  let matches = [];
+  let picked = -1;
+  const closeResults = () => {
+    results.hidden = true;
+    matches = [];
+    picked = -1;
+  };
+  const refresh = () => {
+    const displayed = displayMap();
+    if (!displayed || mode !== 'graph') { closeResults(); return; }
+    const query = search.value.trim().toLowerCase();
+    matches = displayed.nodes
+      .filter(node => !query || node.title.toLowerCase().includes(query))
+      .slice(0, 12);
+    picked = matches.length ? Math.min(matches.length - 1, Math.max(0, picked)) : -1;
+    results.replaceChildren(...matches.map((node, index) => {
+      const option = element('button', 'graph-search-option', node.title);
+      option.type = 'button';
+      option.id = 'graph-option-' + index;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(index === picked));
+      option.onclick = () => { graphNavigate(node.id); closeResults(); search.value = ''; };
+      return option;
+    }));
+    results.hidden = !matches.length;
+    search.setAttribute('aria-expanded', String(!results.hidden));
+  };
+  search.setAttribute('role', 'combobox');
+  search.setAttribute('aria-controls', results.id);
+  search.setAttribute('aria-expanded', 'false');
+  search.oninput = refresh;
+  search.onfocus = refresh;
+  search.onkeydown = event => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (matches.length) {
+        picked = (picked + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length;
+        refresh();
+        const current = results.children[picked];
+        search.setAttribute('aria-activedescendant', current?.id ?? '');
+      }
+      event.preventDefault();
+    } else if (event.key === 'Enter' && picked >= 0 && matches[picked]) {
+      event.preventDefault();
+      graphNavigate(matches[picked].id);
+      closeResults();
+      search.value = '';
+    } else if (event.key === 'Escape') {
+      closeResults();
+      search.blur();
+      event.preventDefault();
+    }
+  };
+  document.addEventListener('pointerdown', event => {
+    if (!results.hidden && !event.target.closest('.graph-search')) closeResults();
+  });
+}
+mode = browserStorage?.getItem(modeKey) === 'graph' ? 'graph' : 'map';
 $('view-mode').onclick = () => {
   if (busy || !allowLeaving()) return;
   viewing = !viewing;
@@ -1220,8 +1508,15 @@ window.addEventListener('beforeunload', event => {
   if (draft?.dirty() || view.hasUnsavedTitle) event.preventDefault();
 });
 window.addEventListener('keydown', event => {
-  if (event.repeat || event.defaultPrevented || $('dialog').open ||
-      event.target.closest?.('input, textarea, select, [contenteditable]') ||
+  const typing = event.target.closest?.('input, textarea, select, [contenteditable]');
+  if (mode === 'graph' && !event.repeat && !event.defaultPrevented && !typing &&
+      !$('dialog').open && displayMap() && !view.gestureActive && !view.editingTitle) {
+    if (event.altKey && event.key === 'ArrowLeft') { event.preventDefault(); graphStep('back'); return; }
+    if (event.altKey && event.key === 'ArrowRight') { event.preventDefault(); graphStep('forward'); return; }
+    if (event.key === 'Home' && !event.ctrlKey && !event.metaKey) { event.preventDefault(); graphNavigate('root'); return; }
+    if (event.key === '/') { event.preventDefault(); $('graph-search').focus(); return; }
+  }
+  if (event.repeat || event.defaultPrevented || $('dialog').open || typing ||
       !map || viewing || view.gestureActive || view.editingTitle) return;
   if (event.key === 'Delete' && selection.some(id => id !== 'root')) {
     event.preventDefault();

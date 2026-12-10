@@ -1,5 +1,5 @@
 import { icon } from './icons.js';
-import { AppError, maxTitleLength, movedBranchNodes, rootBranches } from './map-model.js';
+import { AppError, graphNeighbors, maxTitleLength, movedBranchNodes, rootBranches } from './map-model.js';
 import MarkdownIt from './markdown-it.min.js';
 
 const markdown = new MarkdownIt({ html: false, breaks: true }).disable('image');
@@ -524,11 +524,13 @@ export class MapView {
   layoutPositions = [];
   selection = [];
 
-  constructor(canvas, { onSelect, onOpenLink, onAdd, onMarquee, onRename, onBranchStart, onBranchDrop, onCollapse }) {
+  constructor(canvas, { onSelect, onOpenLink, onAdd, onMarquee, onRename, onBranchStart, onBranchDrop, onCollapse, onNavigate }) {
     this.canvas = canvas;
     this.stage = canvas.querySelector('#stage');
     this.connections = canvas.querySelector('#connections');
     this.nodes = canvas.querySelector('#nodes');
+    this.graph = false;
+    this.graphAnims = [];
     this.previewLayer = this.stage.appendChild(this.connections.ownerSVGElement.cloneNode(false));
     this.previewLayer.classList.add('branch-preview');
     this.previewLayer.setAttribute('hidden', '');
@@ -547,6 +549,7 @@ export class MapView {
     this.onAdd = onAdd;
     this.onRename = onRename;
     this.onCollapse = onCollapse;
+    this.onNavigate = onNavigate;
     canvas.querySelector('#zoom-in').onclick = () => this.zoom(this.scale * 1.22);
     canvas.querySelector('#zoom-out').onclick = () => this.zoom(this.scale / 1.22);
     canvas.querySelector('#fit').onclick = () => this.fit(true);
@@ -645,11 +648,12 @@ export class MapView {
       if (drag || !this.positions.length || event.target.closest('input, textarea, .node-link')) return;
       const interactive = event.target.closest('button');
       const primary = event.button === 0;
-      const pan = event.button === 1 || (primary && (space || (!interactive && (event.pointerType === 'touch' || !this.editable))));
-      const branch = primary && !event.shiftKey && this.editable && (event.pointerType !== 'touch' || this.free) &&
+      const pan = event.button === 1 || (primary && (space ||
+        (!interactive && (this.graph || event.pointerType === 'touch' || !this.editable))));
+      const branch = !this.graph && primary && !event.shiftKey && this.editable && (event.pointerType !== 'touch' || this.free) &&
         interactive?.dataset.nodeId && interactive.dataset.nodeId !== 'root';
       if (!pan && (!primary || (interactive && !branch))) return;
-      const kind = pan ? 'pan' : branch ? 'branch' : 'marquee';
+      const kind = pan ? 'pan' : branch ? 'branch' : this.graph ? 'pan' : 'marquee';
       if (kind !== 'branch') {
         event.preventDefault();
         canvas.focus({ preventScroll: true });
@@ -807,6 +811,8 @@ export class MapView {
     if (this.editor && map?.id !== this.mapId) this.closeEditor(false);
     this.mapId = map?.id;
     this.editable = editable;
+    this.graph = false;
+    this.canvas.classList.remove('graph-mode');
     this.free = map?.layout === 'free';
     this.freeCards = this.free && !textStyle;
     this.canvas.classList.toggle('editable', editable);
@@ -842,6 +848,201 @@ export class MapView {
       [...this.controls.children].find(button => button.dataset.control === focused?.control);
     focusTarget?.focus({ preventScroll: true });
     if (fit) this.fit();
+  }
+
+  renderGraph(map, activeId, selection, { fit = false, editable = false, collapsed, textStyle = false, transition = false } = {}) {
+    const focused = document.activeElement?.dataset;
+    if (this.editor) this.closeEditor(false);
+    const animate = transition && this.graph && this.buttons.size > 0 &&
+      !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let previous = null;
+    if (animate) {
+      const bounds = this.canvas.getBoundingClientRect();
+      previous = { transform: getComputedStyle(this.stage).transform, buttons: new Map(this.buttons), rects: new Map(), edges: [...this.connections.children] };
+      for (const [id, button] of previous.buttons) {
+        const rect = button.getBoundingClientRect();
+        previous.rects.set(id, {
+          x: (rect.left + rect.width / 2 - bounds.left - this.x) / this.scale,
+          y: (rect.top + rect.height / 2 - bounds.top - this.y) / this.scale,
+          width: rect.width / this.scale,
+          height: rect.height / this.scale
+        });
+      }
+      for (const anim of this.graphAnims) anim.cancel();
+      this.graphAnims = [];
+    }
+    this.mapId = map?.id;
+    this.editable = editable;
+    this.graph = true;
+    this.free = map?.layout === 'free';
+    this.mapNodes = map?.nodes ?? [];
+    this.collapsed = collapsed;
+    this.canvas.classList.add('graph-mode');
+    this.canvas.classList.remove('editable');
+    this.canvas.classList.toggle('text-style', textStyle);
+    this.controls.remove();
+    this.controls.replaceChildren();
+
+    const neighborhood = graphNeighbors(map, activeId);
+    this.activeGraphId = neighborhood.active?.id;
+    const buttons = new Map();
+    const make = (node, role) => {
+      const button = mapNodeButton(node);
+      button.dataset.role = role;
+      button.onclick = event => {
+        if (event.target.closest('.node-link') && !event.shiftKey) this.onOpenLink(node.linkedMapId);
+        else this.onNavigate(node.id);
+      };
+      if (editable) {
+        button.ondblclick = () => this.onRename(node.id);
+        button.onkeydown = event => {
+          if (event.key !== 'F2') return;
+          event.preventDefault();
+          this.onRename(node.id);
+        };
+      }
+      buttons.set(node.id, button);
+    };
+    if (neighborhood.active) make(neighborhood.active, 'active');
+    for (const { node } of neighborhood.parents) make(node, 'parent');
+    for (const { node } of neighborhood.children) make(node, 'child');
+    for (const { node } of neighborhood.related) make(node, 'related');
+    this.buttons = buttons;
+    this.nodes.replaceChildren(...buttons.values());
+    if (!neighborhood.active) {
+      this.connections.replaceChildren();
+      this.positions = this.layoutPositions = [];
+      this.transform();
+      return;
+    }
+
+    const sizes = measureNodes(buttons);
+    const rowGap = 92;
+    const itemGap = 28;
+    const sideGap = 88;
+    const positions = [];
+    const active = neighborhood.active;
+    const activeSize = sizes.get(active.id);
+    positions.push({ node: active, x: 0, y: 0, width: activeSize.width, height: activeSize.height, depth: 0 });
+
+    const spread = (items, direction) => {
+      const width = items.reduce((sum, item) => sum + sizes.get(item.node.id).width, 0) + itemGap * (items.length - 1);
+      let x = -width / 2;
+      for (const item of items) {
+        const size = sizes.get(item.node.id);
+        positions.push({
+          node: item.node, x: x + size.width / 2, width: size.width, height: size.height, depth: 1,
+          y: direction * (activeSize.height / 2 + rowGap + size.height / 2)
+        });
+        x += size.width + itemGap;
+      }
+    };
+    spread(neighborhood.parents, -1);
+    spread(neighborhood.children, 1);
+
+    const column = neighborhood.related;
+    let y = -(column.reduce((sum, item) => sum + sizes.get(item.node.id).height, 0) + itemGap * (column.length - 1)) / 2;
+    for (const item of column) {
+      const size = sizes.get(item.node.id);
+      positions.push({
+        node: item.node, y: y + size.height / 2, width: size.width, height: size.height, depth: 1,
+        x: -(activeSize.width / 2 + sideGap + size.width / 2)
+      });
+      y += size.height + itemGap;
+    }
+
+    const byId = new Map(positions.map(position => [position.node.id, position]));
+    for (const position of positions) {
+      const button = buttons.get(position.node.id);
+      button.style.left = (position.x - position.width / 2) + 'px';
+      button.style.top = (position.y - position.height / 2) + 'px';
+    }
+
+    const svg = this.connections.namespaceURI;
+    const paths = [];
+    const draw = (from, to, className, color, directed) => {
+      const path = document.createElementNS(svg, 'path');
+      path.setAttribute('d', connectionGeometry(from, to, true).path);
+      path.setAttribute('class', 'connection graph-edge ' + className);
+      setColor(path, color);
+      path.style.color = 'var(--branch)';
+      if (directed) path.setAttribute('marker-end', 'url(#connection-arrow)');
+      paths.push(path);
+    };
+    const center = byId.get(active.id);
+    for (const item of neighborhood.parents) {
+      draw(byId.get(item.node.id), center, item.primary ? 'graph-main' : 'graph-parent', item.node.color, true);
+    }
+    for (const item of neighborhood.children) {
+      draw(center, byId.get(item.node.id), item.primary ? 'graph-main' : 'graph-child', item.node.color, true);
+    }
+    for (const item of neighborhood.related) {
+      draw(byId.get(item.node.id), center, 'graph-jump', item.node.color, false);
+    }
+    this.connections.replaceChildren(...paths);
+    this.positions = this.layoutPositions = positions;
+    this.select(selection);
+    buttons.get(focused?.nodeId)?.focus({ preventScroll: true });
+    if (fit) this.fit();
+    else {
+      this.x = this.canvas.clientWidth / 2;
+      this.y = this.canvas.clientHeight / 2;
+      this.transform();
+    }
+    if (previous) this.animateGraph(previous, positions, buttons, paths);
+  }
+
+  animateGraph(previous, positions, buttons, paths) {
+    const options = { duration: 340, easing: 'cubic-bezier(.3,.7,.2,1)' };
+    const animations = this.graphAnims;
+    if (previous.transform !== this.stage.style.transform) {
+      animations.push(this.stage.animate(
+        [{ transform: previous.transform }, { transform: this.stage.style.transform }], options));
+    }
+    const byId = new Map(positions.map(position => [position.node.id, position]));
+    for (const position of positions) {
+      const button = buttons.get(position.node.id);
+      const old = previous.rects.get(position.node.id);
+      if (old) {
+        animations.push(button.animate([
+          { transform: 'translate(' + (old.x - position.x) + 'px,' + (old.y - position.y) + 'px)' },
+          { transform: 'translate(0px,0px)' }
+        ], options));
+      } else {
+        animations.push(button.animate([
+          { transform: 'translate(' + -position.x + 'px,' + -position.y + 'px) scale(.45)', opacity: 0 },
+          { transform: 'translate(0px,0px) scale(1)', opacity: 1 }
+        ], { ...options, delay: 40, fill: 'backwards' }));
+      }
+    }
+    for (const [id, button] of previous.buttons) {
+      if (byId.has(id)) continue;
+      const old = previous.rects.get(id);
+      if (!old) continue;
+      button.style.left = (old.x - old.width / 2) + 'px';
+      button.style.top = (old.y - old.height / 2) + 'px';
+      button.classList.add('graph-exit');
+      this.nodes.append(button);
+      const anim = button.animate([
+        { transform: 'translate(0px,0px) scale(1)', opacity: 1 },
+        { transform: 'translate(' + -old.x + 'px,' + -old.y + 'px) scale(.4)', opacity: 0 }
+      ], { ...options, duration: 280, easing: 'cubic-bezier(.5,0,.8,.4)' });
+      anim.finished.then(() => button.remove(), () => button.remove());
+      animations.push(anim);
+    }
+    if (previous.edges.length) {
+      const oldEdges = document.createElementNS(this.connections.namespaceURI, 'g');
+      oldEdges.append(...previous.edges);
+      this.connections.append(oldEdges);
+      const anim = oldEdges.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 220, easing: 'ease-in' });
+      anim.finished.then(() => oldEdges.remove(), () => oldEdges.remove());
+      animations.push(anim);
+    }
+    for (const path of paths) {
+      animations.push(path.animate(
+        [{ opacity: 0 }, { opacity: 1 }],
+        { duration: 300, delay: 90, easing: 'ease-out', fill: 'backwards' }));
+    }
   }
 
   initialBranchPositions() {
@@ -1288,6 +1489,8 @@ export class MapView {
   }
 
   transform() {
+    for (const anim of this.graphAnims) anim.cancel();
+    this.graphAnims.length = 0;
     transformStage(this.stage, this.x, this.y, this.scale);
     if (this.controlsScale !== this.scale && this.controls.isConnected && this.layoutPositions.some(item => item.folded)) {
       const focused = this.controls.contains(document.activeElement) ? document.activeElement.dataset.control : undefined;
@@ -1356,7 +1559,7 @@ export class MapView {
     layer.id = 'nodes';
     stage.append(layer);
     for (const node of this.mapNodes) {
-      const copy = file.importNode(this.buttons.get(node.id), true);
+      const copy = file.importNode(mapNodeButton(node), true);
       copy.querySelector('.node-link')?.remove();
       copy.classList.remove('selected', 'renaming', 'drag-source', 'drop-target');
       copy.removeAttribute('aria-pressed');

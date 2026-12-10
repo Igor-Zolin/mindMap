@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AppError, MapWorkspace, maxBranchOffset, maxTitleLength, nodeColors } from '../public/map-model.js';
+import { AppError, MapWorkspace, linkKinds, maxBranchOffset, maxLinks, maxTitleLength, nodeColors } from '../public/map-model.js';
 
 export { AppError };
 
@@ -15,8 +15,11 @@ const offset = z.number().min(-maxBranchOffset).max(maxBranchOffset);
 const coordinates = { x: offset, y: offset };
 const position = z.object(coordinates).optional();
 const branch = z.object({ id, parentId: id.default('root'), title, notes: notes.default(''), color: color.optional(), side, position, linkedMapId: id.optional() });
+const linkKind = z.enum(linkKinds);
+const link = z.object({ from: id, to: id, kind: linkKind });
+const relation = { from: id, to: id, kind: linkKind };
 const patch = { title: title.optional(), notes: notes.optional(), color: color.optional() };
-const restoreInput = z.object({ ...mutable, layout: layout.optional(), nodes: z.array(z.unknown()).min(1).max(160) });
+const restoreInput = z.object({ ...mutable, layout: layout.optional(), nodes: z.array(z.unknown()).min(1).max(160), links: z.array(z.unknown()).max(maxLinks).optional() });
 
 export const tools = {
   list_maps: { description: 'List mind maps in your workspace with their IDs and revisions.', input: z.object({}), readOnly: true },
@@ -24,7 +27,7 @@ export const tools = {
   create_map: {
     description: 'Create a mind map. To create a complete tree in one call, pass branches with unique IDs and parent IDs. Use root as the parent for top-level branches.',
     input: z.object({
-      title, notes: notes.default(''), color: color.default('violet'), linkedMapId: id.optional(), branches: z.array(branch).max(159).default([]), layout: layout.optional()
+      title, notes: notes.default(''), color: color.default('violet'), linkedMapId: id.optional(), branches: z.array(branch).max(159).default([]), links: z.array(link).max(maxLinks).default([]), layout: layout.optional()
     })
   },
   add_node: {
@@ -42,6 +45,15 @@ export const tools = {
   set_node_link: {
     description: 'Link a node to another map in this workspace. Pass null as linkedMapId to remove the link.',
     input: z.object({ ...mutable, ...nodeId, linkedMapId: id.nullable() })
+  },
+  add_link: {
+    description: 'Create a relation between two nodes of a map for the knowledge graph. kind "parent" adds a directed edge: "from" becomes an extra parent of "to". kind "jump" adds an undirected related link. Rejects duplicates, self links, missing nodes and hierarchy cycles.',
+    input: z.object({ ...mutable, ...relation })
+  },
+  remove_link: {
+    description: 'Remove a relation between two nodes without deleting the nodes. For jump links the order of from and to does not matter.',
+    input: z.object({ ...mutable, ...relation }),
+    destructive: true
   },
   set_node_colors: {
     description: 'Set one palette color for all specified nodes atomically. Only the specified nodes change, including root when selected.',

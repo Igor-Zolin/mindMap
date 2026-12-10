@@ -27,6 +27,13 @@ export const colorFamilies = [
 export const nodeColors = colorFamilies.flat().map(([id]) => id);
 export const maxTitleLength = 320;
 export const maxBranchOffset = 1_000_000;
+export const linkKinds = ['parent', 'jump'];
+export const maxLinks = 320;
+const idPattern = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function linkKey({ from, to, kind }) {
+  return kind === 'jump' ? 'jump:' + [from, to].sort().join('→') : 'parent:' + from + '→' + to;
+}
 
 function branchPosition(position) {
   if (!position || ![position.x, position.y].every(value => Number.isFinite(value) && Math.abs(value) <= maxBranchOffset)) {
@@ -61,12 +68,26 @@ function normalizeTitle(value) {
   return title;
 }
 
+function normalizeExportLinks(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > maxLinks) {
+    throw new AppError('В файле может быть до ' + maxLinks + ' связей');
+  }
+  return value.map(item => {
+    if (typeof item?.from !== 'string' || !idPattern.test(item.from) ||
+        typeof item?.to !== 'string' || !idPattern.test(item.to) ||
+        !linkKinds.includes(item.kind)) {
+      throw new AppError('В файле есть связь с неверным форматом');
+    }
+    return { from: item.from, to: item.to, kind: item.kind };
+  });
+}
+
 export function mapCreationFromExport(document) {
   const nodes = document?.nodes;
   if (!Array.isArray(nodes) || !nodes.length || nodes.length > 160) {
     throw new AppError('В файле должна быть карта с 1–160 узлами');
   }
-  const idPattern = /^[a-zA-Z0-9_-]{1,64}$/;
   const normalized = nodes.map(node => {
     if (typeof node?.id !== 'string' || !idPattern.test(node.id) ||
         (node.id === 'root' ? node.parentId !== null
@@ -88,8 +109,10 @@ export function mapCreationFromExport(document) {
   const root = normalized.find(node => node.id === 'root');
   if (!root) throw new AppError('В карте отсутствует центральный узел');
   const branches = normalized.filter(node => node !== root);
+  const links = normalizeExportLinks(document.links);
   checkTree({ nodes: [root, ...branches] });
-  return { title: root.title, notes: root.notes, color: root.color, linkedMapId: root.linkedMapId, branches, layout: layoutMode(document.layout) };
+  checkLinks({ nodes: [root, ...branches], links });
+  return { title: root.title, notes: root.notes, color: root.color, linkedMapId: root.linkedMapId, branches, links, layout: layoutMode(document.layout) };
 }
 
 const findNode = (map, id) => {
@@ -119,6 +142,143 @@ function checkTree(map) {
       parentId = parent.parentId;
     }
   }
+}
+
+function extraParents(links) {
+  const extra = new Map();
+  for (const link of links ?? []) {
+    if (link.kind !== 'parent') continue;
+    if (!extra.has(link.to)) extra.set(link.to, []);
+    extra.get(link.to).push(link.from);
+  }
+  return extra;
+}
+
+function ancestorsOf(map, nodeId) {
+  const extra = extraParents(map.links);
+  const byId = new Map(map.nodes.map(node => [node.id, node]));
+  const seen = new Set();
+  const queue = [nodeId];
+  while (queue.length) {
+    const id = queue.pop();
+    const node = byId.get(id);
+    if (!node) continue;
+    for (const parentId of [node.parentId, ...(extra.get(id) ?? [])]) {
+      if (parentId && !seen.has(parentId)) {
+        seen.add(parentId);
+        queue.push(parentId);
+      }
+    }
+  }
+  return seen;
+}
+
+export function checkHierarchy(map) {
+  const extra = extraParents(map.links);
+  const byId = new Map(map.nodes.map(node => [node.id, node]));
+  for (const node of map.nodes) {
+    const seen = new Set([node.id]);
+    const queue = [node.id];
+    while (queue.length) {
+      const id = queue.pop();
+      const item = byId.get(id);
+      if (!item) continue;
+      for (const parentId of [item.parentId, ...(extra.get(id) ?? [])]) {
+        if (parentId === node.id) throw new AppError('Связь образует цикл в иерархии');
+        if (!parentId || seen.has(parentId)) continue;
+        seen.add(parentId);
+        queue.push(parentId);
+      }
+    }
+  }
+}
+
+export function checkLinks(map) {
+  const links = map.links ?? [];
+  if (links.length > maxLinks) throw new AppError('В карте может быть до ' + maxLinks + ' связей');
+  const byId = new Map(map.nodes.map(node => [node.id, node]));
+  const seen = new Set();
+  for (const link of links) {
+    if (!linkKinds.includes(link.kind) || !byId.has(link.from) || !byId.has(link.to)) {
+      throw new AppError('Связь указывает на отсутствующий узел');
+    }
+    if (link.from === link.to) throw new AppError('Идею нельзя связать с самой собой');
+    if (link.kind === 'parent' && (link.to === 'root' || byId.get(link.to).parentId === link.from)) {
+      throw new AppError('Связь «родитель → потомок» дублирует ветвь карты');
+    }
+    const key = linkKey(link);
+    if (seen.has(key)) throw new AppError('В карте есть повторная связь');
+    seen.add(key);
+  }
+  checkHierarchy(map);
+}
+
+function addLink(map, { from, to, kind }) {
+  if (!linkKinds.includes(kind)) throw new AppError('Неизвестный тип связи');
+  const source = findNode(map, from);
+  const target = findNode(map, to);
+  if (from === to) throw new AppError('Идею нельзя связать с самой собой');
+  const links = map.links ?? (map.links = []);
+  const key = linkKey({ from, to, kind });
+  if (links.some(item => linkKey(item) === key)) throw new AppError('Такая связь уже существует');
+  if (kind === 'parent') {
+    if (to === 'root') throw new AppError('У центральной идеи не может быть родителей');
+    if (target.parentId === from) throw new AppError('Идея уже является потомком в ветви карты');
+    if (ancestorsOf(map, from).has(to)) throw new AppError('Связь образует цикл в иерархии');
+  }
+  if (links.length >= maxLinks) throw new AppError('В карте может быть до ' + maxLinks + ' связей');
+  links.push({ from: source.id, to: target.id, kind });
+}
+
+function removeLink(map, { from, to, kind }) {
+  const links = map.links ?? [];
+  const key = linkKey({ from, to, kind });
+  const index = links.findIndex(item => linkKey(item) === key);
+  if (index < 0) throw new AppError('Связь не найдена', 404);
+  links.splice(index, 1);
+  if (!links.length) delete map.links;
+}
+
+export function graphNeighbors(map, nodeId) {
+  const nodes = map?.nodes ?? [];
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const active = byId.get(nodeId) ?? byId.get('root');
+  if (!active) return { active: null, parents: [], children: [], related: [], links: [] };
+  const parents = new Map();
+  const children = new Map();
+  const related = new Map();
+  const links = [];
+  if (active.parentId && byId.has(active.parentId)) {
+    const node = byId.get(active.parentId);
+    parents.set(node.id, { node, primary: true });
+    links.push({ role: 'parent', node, primary: true });
+  }
+  for (const node of nodes) {
+    if (node.parentId === active.id) {
+      children.set(node.id, { node, primary: true });
+      links.push({ role: 'child', node, primary: true });
+    }
+  }
+  for (const link of map?.links ?? []) {
+    if (link.kind === 'parent') {
+      if (link.to === active.id && byId.has(link.from)) {
+        if (!parents.has(link.from)) parents.set(link.from, { node: byId.get(link.from), primary: false });
+        links.push({ role: 'parent', node: byId.get(link.from), primary: false, link });
+      } else if (link.from === active.id && byId.has(link.to)) {
+        if (!children.has(link.to)) children.set(link.to, { node: byId.get(link.to), primary: false });
+        links.push({ role: 'child', node: byId.get(link.to), primary: false, link });
+      }
+    } else if (link.from === active.id || link.to === active.id) {
+      const otherId = link.from === active.id ? link.to : link.from;
+      const other = byId.get(otherId);
+      if (other) {
+        if (!related.has(otherId)) related.set(otherId, { node: other });
+        links.push({ role: 'related', node: other, primary: false, link });
+      }
+    }
+  }
+  for (const id of [...parents.keys(), ...children.keys()]) related.delete(id);
+  return { active, parents: [...parents.values()], children: [...children.values()], related: [...related.values()], links };
 }
 
 function treeNodes({ title, notes, color, linkedMapId, branches }) {
@@ -151,7 +311,9 @@ function createMap(maps, args) {
     nodes: treeNodes({ ...args, title })
   };
   if (layoutMode(args.layout) === 'free') map.layout = 'free';
+  if (args.links?.length) map.links = args.links.map(({ from, to, kind }) => ({ from, to, kind }));
   checkTree(map);
+  checkLinks(map);
   removeMissingLinks(map, maps);
   maps.push(map);
   return map;
@@ -241,6 +403,7 @@ export class MapWorkspace {
       if (action === 'restore_map') removeMissingLinks(map, maps);
       checkTree(map);
     }
+    checkLinks(map);
     map.title = map.nodes[0].title;
     markUpdated(map);
     await this.#save(maps);
@@ -261,6 +424,18 @@ export class MapWorkspace {
       const state = mapCreationFromExport(args);
       map.nodes = treeNodes(state);
       map.layout = state.layout;
+      map.links = state.links;
+      if (!map.links.length) delete map.links;
+      return;
+    }
+
+    if (action === 'add_link') {
+      addLink(map, args);
+      return;
+    }
+
+    if (action === 'remove_link') {
+      removeLink(map, args);
       return;
     }
 
@@ -306,6 +481,10 @@ export class MapWorkspace {
         preserveRootSides(map.nodes, removed);
       }
       map.nodes = map.nodes.filter(child => !removed.has(child.id));
+      if (map.links) {
+        map.links = map.links.filter(link => !removed.has(link.from) && !removed.has(link.to));
+        if (!map.links.length) delete map.links;
+      }
       return;
     }
 
